@@ -80,6 +80,10 @@ td{min-width:36px;height:22px}
 td p{margin:2px 0}
 img{max-width:100%}
 .sel{background:#cfe3ff}
+.pb{display:block;border-top:2px dashed #8899aa;margin:10px 0;height:0}
+body.exporting .pb{border-top-color:transparent}
+body.exporting .sel{background:none}
+body.exporting [data-e]{outline:none}
 body.edit [data-e]{outline:1px dashed #7a9cc6;cursor:pointer}
 </style>
 <script>
@@ -400,7 +404,7 @@ document.addEventListener('click',function(e){
                     ln == "r" -> run = RunSt()
                     ln == "rPr" -> if (run != null) inRPr = true
                     ln == "tab" -> out().append("&emsp;")
-                    ln == "br" -> out().append("<br>")
+                    ln == "br" -> out().append(if (p.attr("type") == "page") "<span class=\"pb\"></span>" else "<br>")
                     ln == "t" -> {
                         val t = p.nextText()
                         val idx = nodeCount++
@@ -1008,5 +1012,111 @@ document.addEventListener('click',function(e){
                 .mapNotNull { it.groupValues[1].toIntOrNull() }.maxOrNull() ?: 0) + 1
             insertAfter(xml, idx, pictureXml(rid, cx, cy, nextId, "Picture $n"))
         }
+    }
+
+    // ---------------------------------------------------------------- halaman: tambah / hapus
+    /** Satu blok isi tingkat atas pada satu halaman: paragraf, atau tabel (ids = semua paragraf di dalamnya). */
+    class BlockRef(val isTable: Boolean, val ids: List<String>)
+
+    private val TBL_TOKEN = Regex("<w:tbl(?=[\\s>])[^>]*>|</w:tbl>")
+    private val TEXT_TAG = Regex("<w:t[\\s>/]")
+
+    /** Rentang [mulai, akhir) tabel terluar. */
+    private fun topLevelTables(xml: String): List<Pair<Int, Int>> {
+        val out = ArrayList<Pair<Int, Int>>()
+        var depth = 0
+        var start = 0
+        for (m in TBL_TOKEN.findAll(xml)) {
+            if (m.value.startsWith("</")) {
+                if (depth > 0) {
+                    depth--
+                    if (depth == 0) out.add(Pair(start, m.range.last + 1))
+                }
+            } else {
+                if (depth == 0) start = m.range.first
+                depth++
+            }
+        }
+        return out
+    }
+
+    /**
+     * Tambah halaman: sisipkan page break setelah paragraf [afterId] (kalau paragraf itu di dalam tabel,
+     * setelah tabelnya). Di tengah dokumen dibuat satu halaman kosong; di akhir dokumen, satu halaman baru.
+     */
+    fun insertPageBreak(model: Model, afterId: String?): ByteArray {
+        val idx = afterId?.removePrefix("d")?.toIntOrNull()
+        val pb = "<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>"
+        return editDocument(model) { xml ->
+            var pos = bodyEndPos(xml)
+            if (idx != null) {
+                val sp = paragraphSpans(xml).getOrNull(idx)
+                if (sp != null && sp.valid) {
+                    pos = sp.end
+                    val t = topLevelTables(xml).firstOrNull { sp.start >= it.first && sp.start < it.second }
+                    if (t != null) pos = t.second
+                }
+            }
+            val block = if (pos >= bodyEndPos(xml)) pb + "<w:p/>" else pb + pb
+            xml.substring(0, pos) + block + xml.substring(pos)
+        }
+    }
+
+    /** Hapus isi halaman: buang blok-blok [blocks] (paragraf / tabel tingkat atas) dari dokumen. */
+    fun deleteBlocks(model: Model, blocks: List<BlockRef>): ByteArray = editDocument(model) { xml ->
+        val spans = paragraphSpans(xml)
+        val tables = topLevelTables(xml)
+        val edits = ArrayList<Triple<Int, Int, String>>()
+        val doneTables = HashSet<Int>()
+        for (b in blocks) {
+            val idx = b.ids.firstOrNull()?.removePrefix("d")?.toIntOrNull() ?: continue
+            val sp = spans.getOrNull(idx) ?: continue
+            if (!sp.valid) continue
+            if (b.isTable) {
+                val t = tables.firstOrNull { sp.start >= it.first && sp.start < it.second } ?: continue
+                if (doneTables.add(t.first)) edits.add(Triple(t.first, t.second, ""))
+            } else {
+                val whole = xml.substring(sp.start, sp.end)
+                if (!whole.contains("<w:sectPr")) {
+                    edits.add(Triple(sp.start, sp.end, ""))
+                } else if (!sp.selfClosing) {
+                    // paragraf pembawa pengaturan bagian (ukuran kertas, dll.): kosongkan isinya, pengaturan tetap
+                    val inner = xml.substring(sp.startEnd, sp.endTagStart)
+                    val ppr = Regex("<w:pPr>.*?</w:pPr>", RegexOption.DOT_MATCHES_ALL).find(inner)?.value ?: ""
+                    edits.add(Triple(sp.start, sp.end, xml.substring(sp.start, sp.startEnd) + ppr + "</w:p>"))
+                }
+            }
+        }
+        val sb = StringBuilder(xml)
+        for (e in edits.sortedByDescending { it.first }) sb.replace(e.first, e.second, e.third)
+        tidyBody(sb.toString())
+    }
+
+    /** Rapikan setelah penghapusan: buang paragraf page-break sisa di akhir, pastikan ada paragraf & tidak berakhir tabel. */
+    private fun tidyBody(x0: String): String {
+        var x = x0
+        var guard = 0
+        while (guard++ < 5) {
+            val sps = paragraphSpans(x)
+            val tb = topLevelTables(x)
+            val end = bodyEndPos(x)
+            val last = sps.lastOrNull { sp ->
+                sp.valid && sp.end <= end && tb.none { t -> sp.start >= t.first && sp.start < t.second }
+            } ?: break
+            val whole = x.substring(last.start, last.end)
+            val onlyBreak = whole.contains("w:type=\"page\"") && !TEXT_TAG.containsMatchIn(whole) &&
+                !whole.contains("<w:drawing") && !whole.contains("<w:sectPr")
+            if (!onlyBreak || sps.count { it.valid } <= 1) break
+            x = x.substring(0, last.start) + x.substring(last.end)
+        }
+        if (!Regex("<w:p[\\s/>]").containsMatchIn(x)) {
+            val p = bodyEndPos(x)
+            x = x.substring(0, p) + "<w:p/>" + x.substring(p)
+        }
+        val end2 = bodyEndPos(x)
+        if (x.substring(0, end2).trimEnd().endsWith("</w:tbl>")) {
+            x = x.substring(0, end2) + "<w:p/>" + x.substring(end2)
+        }
+        return x
     }
 }

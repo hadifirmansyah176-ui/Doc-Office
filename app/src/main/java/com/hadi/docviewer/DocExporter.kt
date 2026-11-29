@@ -14,14 +14,27 @@ import org.json.JSONTokener
 
 /**
  * Mengubah halaman HTML dokumen menjadi potongan-potongan gambar seukuran halaman A4
- * (dipakai untuk Save As PDF / JPEG / JPG / PNG).
+ * (dipakai untuk Save As PDF / JPEG / JPG / PNG dan untuk thumbnail halaman).
  * Memakai WebView tersendiri yang tidak terlihat supaya tampilan utama tidak terganggu.
- * Batas halaman dipilih di antara paragraf / baris tabel agar tulisan tidak terpotong di tengah.
+ * Batas halaman: (1) page break yang sengaja disisipkan, (2) di antara paragraf / baris tabel
+ * supaya tulisan tidak terpotong di tengah.
  */
 class DocExporter(private val act: Activity, private val html: String) {
 
-    class Plan(val cuts: List<Double>, val wCss: Double, val hCss: Double) {
+    /** Satu blok isi tingkat atas (paragraf atau tabel) beserta letaknya (piksel CSS dari atas dokumen). */
+    class Block(val top: Double, val isTable: Boolean, val ids: List<String>)
+
+    class Plan(
+        val cuts: List<Double>, val wCss: Double, val hCss: Double,
+        val blocks: List<Block> = emptyList()
+    ) {
         val pages: Int get() = cuts.size - 1
+
+        /** Blok-blok yang berada di halaman ke-[i] (mulai 0). */
+        fun blocksOfPage(i: Int): List<Block> {
+            if (i < 0 || i >= pages) return emptyList()
+            return blocks.filter { it.top >= cuts[i] - 0.5 && it.top < cuts[i + 1] - 0.5 }
+        }
     }
 
     private var web: WebView? = null
@@ -29,9 +42,11 @@ class DocExporter(private val act: Activity, private val html: String) {
 
     private val planJs = """
 (function(){
+  document.body.classList.add('exporting');
   var de=document.documentElement;
   var W=de.clientWidth;
   var H=Math.max(de.scrollHeight,document.body.scrollHeight);
+  var y0=window.pageYOffset;
   var els=document.querySelectorAll('p,tr,h3,img,.slide');
   var b=[];
   for(var i=0;i<els.length;i++){
@@ -42,9 +57,23 @@ class DocExporter(private val act: Activity, private val html: String) {
       if(inCell)continue;
     }
     var r=el.getBoundingClientRect();
-    b.push(r.bottom+window.pageYOffset);
+    b.push(r.bottom+y0);
   }
-  return JSON.stringify({w:W,h:H,b:b});
+  var pb=[];
+  var pbs=document.querySelectorAll('.pb');
+  for(var j=0;j<pbs.length;j++){pb.push(pbs[j].getBoundingClientRect().bottom+y0);}
+  var blocks=[];
+  var ch=document.body.children;
+  for(var k=0;k<ch.length;k++){
+    var c=ch[k],tn=c.tagName,ids=[];
+    if(tn==='P'&&c.getAttribute('data-e')){ids.push(c.getAttribute('data-e'));}
+    else if(tn==='TABLE'){
+      var ps=c.querySelectorAll('p[data-e]');
+      for(var n=0;n<ps.length;n++){ids.push(ps[n].getAttribute('data-e'));}
+    }
+    if(ids.length){blocks.push({t:c.getBoundingClientRect().top+y0,tb:(tn==='TABLE'),ids:ids});}
+  }
+  return JSON.stringify({w:W,h:H,b:b,pb:pb,blocks:blocks});
 })()
 """
 
@@ -109,16 +138,32 @@ class DocExporter(private val act: Activity, private val html: String) {
     private fun buildPlan(o: JSONObject): Plan {
         val w = o.getDouble("w")
         val h = o.getDouble("h")
-        val arr = o.getJSONArray("b")
         val bottoms = ArrayList<Double>()
-        for (i in 0 until arr.length()) bottoms.add(arr.getDouble(i))
+        o.optJSONArray("b")?.let { for (i in 0 until it.length()) bottoms.add(it.getDouble(i)) }
         bottoms.sort()
+        val forced = ArrayList<Double>()
+        o.optJSONArray("pb")?.let { for (i in 0 until it.length()) forced.add(it.getDouble(i)) }
+        forced.sort()
+        val blocks = ArrayList<Block>()
+        o.optJSONArray("blocks")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val ob = arr.getJSONObject(i)
+                val idArr = ob.getJSONArray("ids")
+                val ids = ArrayList<String>()
+                for (k in 0 until idArr.length()) ids.add(idArr.getString(k))
+                blocks.add(Block(ob.getDouble("t"), ob.optBoolean("tb", false), ids))
+            }
+        }
+
         val pageH = w * 842.0 / 595.0
         val cuts = arrayListOf(0.0)
         var start = 0.0
         var guard = 0
-        while (start < h - 1 && guard++ < 2000) {
+        while (start < h - 1 && guard++ < 3000) {
             val limit = start + pageH
+            // page break yang disengaja: halaman berakhir tepat di situ
+            val f = forced.firstOrNull { it > start + 1 && it <= limit && it < h - 1 }
+            if (f != null) { cuts.add(f); start = f; continue }
             if (limit >= h) { cuts.add(h); break }
             var cut = limit
             for (x in bottoms) if (x > start + pageH * 0.4 && x <= limit) cut = x   // terurut naik -> yang terakhir = terbesar
@@ -126,11 +171,15 @@ class DocExporter(private val act: Activity, private val html: String) {
             start = cut
         }
         if (cuts.size < 2) cuts.add(maxOf(h, 1.0))
-        return Plan(cuts, w, h)
+        if (cuts.last() < h - 1) cuts.add(h)
+        return Plan(cuts, w, h, blocks)
     }
 
-    /** Gambar tiap halaman satu per satu (thread utama). [onPage] harus selesai memakai bitmap sebelum kembali. */
-    fun render(plan: Plan, onPage: (Int, Bitmap) -> Unit, onDone: (String?) -> Unit) {
+    fun render(plan: Plan, onPage: (Int, Bitmap) -> Unit, onDone: (String?) -> Unit) =
+        render(plan, Int.MAX_VALUE, onPage, onDone)
+
+    /** Gambar tiap halaman satu per satu (thread utama), paling banyak [maxPages]. [onPage] harus selesai memakai bitmap. */
+    fun render(plan: Plan, maxPages: Int, onPage: (Int, Bitmap) -> Unit, onDone: (String?) -> Unit) {
         val w = web ?: return onDone("Penampil belum siap")
         try {
             val vw = w.width
@@ -143,9 +192,10 @@ class DocExporter(private val act: Activity, private val html: String) {
             w.layout(0, 0, vw, fullH)
             val s = fullH / plan.hCss
             val wPx = Math.round(plan.wCss * s).toInt().coerceAtLeast(1)
+            val total = minOf(plan.pages, maxPages)
             var i = 0
             fun step() {
-                if (i >= plan.pages) { onDone(null); return }
+                if (i >= total) { onDone(null); return }
                 try {
                     val y0 = plan.cuts[i] * s
                     val y1 = plan.cuts[i + 1] * s

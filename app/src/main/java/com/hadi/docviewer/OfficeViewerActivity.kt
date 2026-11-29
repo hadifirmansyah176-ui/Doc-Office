@@ -23,6 +23,13 @@ import android.widget.GridLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.Toast
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import org.json.JSONArray
@@ -31,6 +38,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.util.TreeSet
 import kotlin.concurrent.thread
 
 class OfficeViewerActivity : BaseActivity() {
@@ -66,6 +74,21 @@ class OfficeViewerActivity : BaseActivity() {
     private val selected = LinkedHashSet<String>()
     private var savedScroll = 0
     private lateinit var fileName: String
+
+    // thumbnail halaman
+    private lateinit var thumbScroll: HorizontalScrollView
+    private lateinit var thumbRow: LinearLayout
+    private var thumbVisible = false
+    private var thumbItem: MenuItem? = null
+    private val marked = TreeSet<Int>()              // halaman yang ditandai (mulai 0)
+    private var lastPlan: DocExporter.Plan? = null
+    private var thumbGen = 0
+    private var docVersion = 0                       // naik setiap dokumen berubah
+    private var planVersion = -1                     // versi dokumen yang dipakai untuk lastPlan
+    private val thumbBitmaps = ArrayList<Bitmap>()
+    private val thumbBoxes = ArrayList<FrameLayout>()
+    private val thumbBadges = ArrayList<TextView>()
+    private val thumbHandler = Handler(Looper.getMainLooper())
 
     // hasil pemilihan lokasi simpan (file / folder)
     private var pendingUri: ((Uri) -> Unit)? = null
@@ -110,9 +133,11 @@ class OfficeViewerActivity : BaseActivity() {
         }
         ribbon = buildRibbon()
         ribbon.visibility = View.GONE
+        buildThumbPanel()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(thumbScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             addView(ribbon, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         setContentView(root)
@@ -154,6 +179,7 @@ class OfficeViewerActivity : BaseActivity() {
         menu.add(0, 1, 0, "Mode Edit Teks").isCheckable = true
         menu.add(0, 2, 1, "Batalkan perubahan terakhir")
         menu.add(0, 3, 2, "Save As...")
+        thumbItem = menu.add(0, 4, 3, "Thumbnail Halaman").apply { isCheckable = true; isChecked = thumbVisible }
         menu.add(0, BaseActivity.ID_SHARE, 50, "Kirim ke...")
         return super.onCreateOptionsMenu(menu)      // + Buka File, Tentang
     }
@@ -163,6 +189,7 @@ class OfficeViewerActivity : BaseActivity() {
             1 -> toggleEditMode(item)
             2 -> undo()
             3 -> saveAsDialog()
+            4 -> setThumbs(!thumbVisible)
             else -> return super.onOptionsItemSelected(item)
         }
         return true
@@ -239,6 +266,9 @@ class OfficeViewerActivity : BaseActivity() {
         } else {
             ribbonRow.addView(rb("Picture") { imagePicker.launch(arrayOf("image/*")) })
             ribbonRow.addView(rb("Table") { insertTableDialog() })
+            ribbonRow.addView(rb("Add Page") { addPage() })
+            ribbonRow.addView(rb("Delete Page") { deletePages() })
+            ribbonRow.addView(rb("Pages") { setThumbs(!thumbVisible) })
         }
     }
 
@@ -452,6 +482,7 @@ class OfficeViewerActivity : BaseActivity() {
                     undoStack.add(before)
                     if (undoStack.size > 10) undoStack.removeAt(0)
                     dirty = true
+                    docVersion++
                     model = nm
                     if (!keepSelection) selected.clear()
                     showModel()
@@ -472,6 +503,7 @@ class OfficeViewerActivity : BaseActivity() {
     }
 
     private fun onPageReady() {
+        scheduleThumbs()
         web.evaluateJavascript("setEdit($editMode)", null)
         if (selected.isNotEmpty()) {
             web.evaluateJavascript("selectIds(${JSONArray(selected.toList())})", null)
@@ -503,6 +535,8 @@ class OfficeViewerActivity : BaseActivity() {
                     model = nm
                     selected.clear()
                     dirty = undoStack.isNotEmpty()
+                    docVersion++
+                    marked.clear()
                     showModel()
                 }
             }
@@ -666,5 +700,224 @@ class OfficeViewerActivity : BaseActivity() {
                 toastUi("Gagal menyiapkan file: ${t.message ?: t.javaClass.simpleName}")
             }
         }
+    }
+
+    // ================================================================ thumbnail halaman
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun buildThumbPanel() {
+        thumbRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        thumbScroll = HorizontalScrollView(this).apply {
+            setBackgroundColor(0xFF37474F.toInt())
+            visibility = View.GONE
+            addView(thumbRow)
+        }
+    }
+
+    private fun setThumbs(on: Boolean) {
+        thumbVisible = on
+        thumbScroll.visibility = if (on) View.VISIBLE else View.GONE
+        thumbItem?.isChecked = on
+        if (on) {
+            showThumbMessage("Membuat thumbnail...")
+            scheduleThumbs(100)
+        } else {
+            thumbGen++
+            thumbHandler.removeCallbacksAndMessages(null)
+            clearThumbs()
+        }
+    }
+
+    private fun showThumbMessage(msg: String) {
+        clearThumbs()
+        thumbRow.removeAllViews()
+        thumbRow.addView(TextView(this).apply {
+            text = msg
+            setTextColor(Color.WHITE)
+            setPadding(dp(8), dp(24), dp(8), dp(24))
+        })
+    }
+
+    private fun clearThumbs() {
+        for (b in thumbBoxes) (b.getChildAt(0) as? ImageView)?.setImageDrawable(null)
+        for (bmp in thumbBitmaps) if (!bmp.isRecycled) bmp.recycle()
+        thumbBitmaps.clear()
+        thumbBoxes.clear()
+        thumbBadges.clear()
+    }
+
+    private fun scheduleThumbs(delay: Long = 600) {
+        if (!thumbVisible || currentHtml.isEmpty()) return
+        thumbHandler.removeCallbacksAndMessages(null)
+        thumbHandler.postDelayed({ refreshThumbs() }, delay)
+    }
+
+    /** Buat ulang thumbnail dari dokumen saat ini (maksimal 60 halaman pertama). */
+    private fun refreshThumbs() {
+        if (!thumbVisible || currentHtml.isEmpty()) return
+        val gen = ++thumbGen
+        val ver = docVersion
+        val ex = DocExporter(this, currentHtml)
+        val thumbs = ArrayList<Bitmap>()
+        ex.prepare({ plan ->
+            if (gen != thumbGen) {
+                ex.dispose()
+            } else {
+                val tw = dp(84)
+                ex.render(plan, 60, { _, bmp ->
+                    if (gen == thumbGen) {
+                        val th = maxOf(1, (bmp.height.toLong() * tw / bmp.width).toInt())
+                        thumbs.add(Bitmap.createScaledBitmap(bmp, tw, th, true))
+                    }
+                }, { err ->
+                    ex.dispose()
+                    if (gen != thumbGen) {
+                        thumbs.forEach { it.recycle() }
+                    } else if (err != null) {
+                        thumbs.forEach { it.recycle() }
+                        showThumbMessage("Gagal membuat thumbnail")
+                    } else {
+                        lastPlan = plan
+                        planVersion = ver
+                        buildThumbs(plan, thumbs)
+                    }
+                })
+            }
+        }, { _ ->
+            ex.dispose()
+            if (gen == thumbGen) showThumbMessage("Gagal membuat thumbnail")
+        })
+    }
+
+    private fun buildThumbs(plan: DocExporter.Plan, thumbs: List<Bitmap>) {
+        clearThumbs()
+        thumbBitmaps.addAll(thumbs)
+        if (marked.any { it >= thumbs.size }) marked.clear()
+        thumbRow.removeAllViews()
+        val tw = dp(84)
+        thumbs.forEachIndexed { i, bmp ->
+            val box = FrameLayout(this).apply { setPadding(dp(3), dp(3), dp(3), dp(3)) }
+            val iv = ImageView(this).apply {
+                setImageBitmap(bmp)
+                setBackgroundColor(Color.WHITE)
+                scaleType = ImageView.ScaleType.FIT_XY
+            }
+            box.addView(iv, FrameLayout.LayoutParams(tw, bmp.height))
+            val num = TextView(this).apply {
+                text = "${i + 1}"
+                setTextColor(Color.WHITE)
+                setBackgroundColor(0xAA000000.toInt())
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setPadding(dp(6), 0, dp(6), 0)
+            }
+            box.addView(num, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.START))
+            val badge = TextView(this).apply {
+                text = "\u2713"
+                setTextColor(Color.WHITE)
+                setBackgroundColor(0xFFD32F2F.toInt())
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setPadding(dp(5), 0, dp(5), 0)
+                visibility = View.GONE
+            }
+            box.addView(badge, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END))
+            box.setOnClickListener { scrollToPage(i) }                 // ketuk = lompat ke halaman
+            box.setOnLongClickListener {                               // tahan = tandai / batal tandai
+                box.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                toggleMark(i)
+                true
+            }
+            thumbRow.addView(box, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) })
+            thumbBoxes.add(box)
+            thumbBadges.add(badge)
+            paintMark(i)
+        }
+        if (plan.pages > thumbs.size) {
+            thumbRow.addView(TextView(this).apply {
+                text = "+${plan.pages - thumbs.size} halaman lagi"
+                setTextColor(Color.WHITE)
+                setPadding(dp(8), dp(24), dp(8), dp(24))
+            })
+        }
+    }
+
+    private fun paintMark(i: Int) {
+        if (i !in thumbBoxes.indices) return
+        val on = marked.contains(i)
+        thumbBoxes[i].setBackgroundColor(if (on) 0xFFD32F2F.toInt() else Color.TRANSPARENT)
+        thumbBadges[i].visibility = if (on) View.VISIBLE else View.GONE
+    }
+
+    private fun toggleMark(i: Int) {
+        if (!marked.add(i)) marked.remove(i)
+        paintMark(i)
+        toast(if (marked.contains(i)) "Halaman ${i + 1} ditandai" else "Tanda halaman ${i + 1} dihapus")
+    }
+
+    private fun scrollToPage(i: Int) {
+        val y = lastPlan?.cuts?.getOrNull(i) ?: return
+        web.evaluateJavascript("window.scrollTo(0, $y)", null)
+    }
+
+    // ================================================================ tambah / hapus halaman
+    /** Tambah halaman setelah paragraf terpilih, atau setelah halaman yang ditandai, atau di akhir dokumen. */
+    private fun addPage() {
+        val m = model
+        if (m == null || m.kind != "doc") {
+            toast("Add Page hanya untuk dokumen Word (.docx)", true)
+            return
+        }
+        var after: String? = afterIdForInsert()
+        val plan = lastPlan
+        if (after == null && marked.isNotEmpty() && plan != null && planVersion == docVersion) {
+            after = plan.blocksOfPage(marked.last()).lastOrNull()?.ids?.lastOrNull()
+        }
+        val a = after
+        marked.clear()
+        mutate(false) { mm -> OfficeEditor.insertPageBreak(mm, a) }
+    }
+
+    /** Hapus halaman yang ditandai (isinya dibuang dari dokumen). */
+    private fun deletePages() {
+        val m = model
+        if (m == null || m.kind != "doc") {
+            toast("Delete Page hanya untuk dokumen Word (.docx)", true)
+            return
+        }
+        val plan = lastPlan
+        if (marked.isEmpty() || plan == null) {
+            toast("Tandai halaman dulu: buka thumbnail (Pages), lalu tahan halaman yang ingin dihapus", true)
+            return
+        }
+        if (planVersion != docVersion) {
+            toast("Thumbnail sedang diperbarui, coba lagi sebentar")
+            return
+        }
+        val pages = marked.toList()
+        val refs = ArrayList<OfficeEditor.BlockRef>()
+        for (pg in pages) for (b in plan.blocksOfPage(pg)) refs.add(OfficeEditor.BlockRef(b.isTable, b.ids))
+        if (refs.isEmpty()) {
+            toast("Halaman yang ditandai tidak punya isi yang bisa dihapus")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Delete Page")
+            .setMessage("Hapus halaman ${pages.joinToString(", ") { (it + 1).toString() }}? Isinya akan dihapus dari dokumen (bisa dibatalkan lewat menu \"Batalkan perubahan terakhir\").")
+            .setPositiveButton("Hapus") { _, _ ->
+                marked.clear()
+                selected.clear()
+                mutate(false) { mm -> OfficeEditor.deleteBlocks(mm, refs) }
+            }
+            .setNegativeButton("Batal", null)
+            .show()
     }
 }
