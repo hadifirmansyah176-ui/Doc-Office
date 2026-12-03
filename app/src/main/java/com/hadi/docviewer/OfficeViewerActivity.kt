@@ -21,6 +21,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.GridLayout
 import android.widget.HorizontalScrollView
+import android.widget.ScrollView
 import android.widget.LinearLayout
 import android.widget.Toast
 import android.os.Handler
@@ -76,7 +77,7 @@ class OfficeViewerActivity : BaseActivity() {
     private lateinit var fileName: String
 
     // thumbnail halaman
-    private lateinit var thumbScroll: HorizontalScrollView
+    private lateinit var thumbScroll: ScrollView
     private lateinit var thumbRow: LinearLayout
     private var thumbVisible = false
     private var thumbItem: MenuItem? = null
@@ -134,10 +135,15 @@ class OfficeViewerActivity : BaseActivity() {
         ribbon = buildRibbon()
         ribbon.visibility = View.GONE
         buildThumbPanel()
+        // thumbnail di sisi KIRI layar, dokumen di sebelah kanannya, menu Home/Insert di bawah
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(thumbScroll, LinearLayout.LayoutParams(dp(92), ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(web, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-            addView(thumbScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             addView(ribbon, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         setContentView(root)
@@ -154,7 +160,7 @@ class OfficeViewerActivity : BaseActivity() {
                 val m = if (isZip) OfficeEditor.open(bytes, ext.removeSuffix("x")) else null
                 if (m != null) {
                     model = m
-                    html = OfficeParser.wrap(m.html + OfficeEditor.EDIT_ASSETS)
+                    html = wrapModel(m)
                 } else {
                     html = OfficeParser.toHtml(ByteArrayInputStream(bytes), ext)   // format lama: baca saja
                 }
@@ -165,6 +171,7 @@ class OfficeViewerActivity : BaseActivity() {
                 if (isFinishing) return@runOnUiThread
                 currentHtml = html
                 web.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+                if (model?.kind == "doc") setThumbs(true)     // thumbnail langsung aktif untuk file Word
             }
         }
     }
@@ -269,6 +276,7 @@ class OfficeViewerActivity : BaseActivity() {
             ribbonRow.addView(rb("Add Page") { addPage() })
             ribbonRow.addView(rb("Delete Page") { deletePages() })
             ribbonRow.addView(rb("Pages") { setThumbs(!thumbVisible) })
+            ribbonRow.addView(rb("Page Size") { pageSizeDialog() })
         }
     }
 
@@ -498,7 +506,7 @@ class OfficeViewerActivity : BaseActivity() {
 
     private fun showModel() {
         val m = model ?: return
-        currentHtml = OfficeParser.wrap(m.html + OfficeEditor.EDIT_ASSETS)
+        currentHtml = wrapModel(m)
         web.loadDataWithBaseURL(null, currentHtml, "text/html", "UTF-8", null)
     }
 
@@ -611,7 +619,7 @@ class OfficeViewerActivity : BaseActivity() {
             return
         }
         val dlg = progress("Menyiapkan halaman...")
-        val ex = DocExporter(this, currentHtml)
+        val ex = DocExporter(this, currentHtml, 1.5f)
         ex.prepare({ plan ->
             dlg.dismiss()
             chooseExportTarget(ex, plan, fmt)
@@ -646,9 +654,9 @@ class OfficeViewerActivity : BaseActivity() {
         val base = baseName()
         ex.render(plan, { i, bmp ->
             if (pdf != null) {
-                val page = pdf.startPage(PdfDocument.PageInfo.Builder(595, 842, i + 1).create())
-                val sc = 595f / bmp.width
-                page.canvas.drawBitmap(bmp, null, RectF(0f, 0f, 595f, bmp.height * sc), null)
+                val page = pdf.startPage(PdfDocument.PageInfo.Builder(plan.pdfW, plan.pdfH, i + 1).create())
+                val sc = plan.pdfW.toFloat() / bmp.width
+                page.canvas.drawBitmap(bmp, null, RectF(0f, 0f, plan.pdfW.toFloat(), bmp.height * sc), null)
                 pdf.finishPage(page)
             } else {
                 val cf = if (fmt == "png") Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
@@ -707,10 +715,10 @@ class OfficeViewerActivity : BaseActivity() {
 
     private fun buildThumbPanel() {
         thumbRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = LinearLayout.VERTICAL
             setPadding(dp(6), dp(6), dp(6), dp(6))
         }
-        thumbScroll = HorizontalScrollView(this).apply {
+        thumbScroll = ScrollView(this).apply {
             setBackgroundColor(0xFF37474F.toInt())
             visibility = View.GONE
             addView(thumbRow)
@@ -737,7 +745,8 @@ class OfficeViewerActivity : BaseActivity() {
         thumbRow.addView(TextView(this).apply {
             text = msg
             setTextColor(Color.WHITE)
-            setPadding(dp(8), dp(24), dp(8), dp(24))
+            textSize = 11f
+            setPadding(dp(4), dp(12), dp(4), dp(12))
         })
     }
 
@@ -760,13 +769,13 @@ class OfficeViewerActivity : BaseActivity() {
         if (!thumbVisible || currentHtml.isEmpty()) return
         val gen = ++thumbGen
         val ver = docVersion
-        val ex = DocExporter(this, currentHtml)
+        val ex = DocExporter(this, currentHtml, 0.5f)
         val thumbs = ArrayList<Bitmap>()
         ex.prepare({ plan ->
             if (gen != thumbGen) {
                 ex.dispose()
             } else {
-                val tw = dp(84)
+                val tw = dp(72)
                 ex.render(plan, 60, { _, bmp ->
                     if (gen == thumbGen) {
                         val th = maxOf(1, (bmp.height.toLong() * tw / bmp.width).toInt())
@@ -797,7 +806,7 @@ class OfficeViewerActivity : BaseActivity() {
         thumbBitmaps.addAll(thumbs)
         if (marked.any { it >= thumbs.size }) marked.clear()
         thumbRow.removeAllViews()
-        val tw = dp(84)
+        val tw = dp(72)
         thumbs.forEachIndexed { i, bmp ->
             val box = FrameLayout(this).apply { setPadding(dp(3), dp(3), dp(3), dp(3)) }
             val iv = ImageView(this).apply {
@@ -836,7 +845,7 @@ class OfficeViewerActivity : BaseActivity() {
                 true
             }
             thumbRow.addView(box, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) })
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
             thumbBoxes.add(box)
             thumbBadges.add(badge)
             paintMark(i)
@@ -845,7 +854,8 @@ class OfficeViewerActivity : BaseActivity() {
             thumbRow.addView(TextView(this).apply {
                 text = "+${plan.pages - thumbs.size} halaman lagi"
                 setTextColor(Color.WHITE)
-                setPadding(dp(8), dp(24), dp(8), dp(24))
+                textSize = 11f
+                setPadding(dp(4), dp(12), dp(4), dp(12))
             })
         }
     }
@@ -918,6 +928,43 @@ class OfficeViewerActivity : BaseActivity() {
                 mutate(false) { mm -> OfficeEditor.deleteBlocks(mm, refs) }
             }
             .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    // ================================================================ ukuran kertas
+    /** HTML lengkap untuk model: dokumen Word memakai lebar viewport = lebar kertas, supaya lembar tampil utuh. */
+    private fun wrapModel(m: OfficeEditor.Model): String {
+        val full = m.html + OfficeEditor.EDIT_ASSETS
+        if (m.kind != "doc") return OfficeParser.wrap(full)
+        val vw = Math.round(m.pageW / 15.0).toInt() + 32          // lebar kertas (piksel CSS) + tepi abu-abu
+        return OfficeParser.wrap(full, "width=$vw, minimum-scale=0.2, maximum-scale=5", "padding:0;margin:0;background:#cfd8dc")
+    }
+
+    private fun sizeLabel(m: OfficeEditor.Model): String {
+        fun near(a: Int, b: Int) = Math.abs(a - b) < 60
+        return when {
+            near(m.pageW, 11906) && near(m.pageH, 16838) -> "A4"
+            near(m.pageW, 12189) && near(m.pageH, 18709) || near(m.pageW, 12240) && near(m.pageH, 18720) -> "F4"
+            near(m.pageW, 12240) && near(m.pageH, 15840) -> "Letter"
+            else -> "${Math.round(m.pageW / 56.69)} x ${Math.round(m.pageH / 56.69)} mm"
+        }
+    }
+
+    /** Pilih ukuran kertas dokumen: A4 penuh atau F4 penuh. */
+    private fun pageSizeDialog() {
+        val m = model
+        if (m == null || m.kind != "doc") {
+            toast("Page Size hanya untuk dokumen Word (.docx)", true)
+            return
+        }
+        val items = arrayOf("A4  (210 x 297 mm)", "F4 / Folio  (215 x 330 mm)")
+        AlertDialog.Builder(this)
+            .setTitle("Page Size (sekarang: ${sizeLabel(m)})")
+            .setItems(items) { _, i ->
+                marked.clear()
+                if (i == 0) mutate(true) { mm -> OfficeEditor.setPageSize(mm, 11906, 16838) }
+                else mutate(true) { mm -> OfficeEditor.setPageSize(mm, 12189, 18709) }
+            }
             .show()
     }
 }

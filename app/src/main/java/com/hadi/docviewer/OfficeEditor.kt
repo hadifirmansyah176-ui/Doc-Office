@@ -32,7 +32,12 @@ object OfficeEditor {
         val numeric: Boolean = false // xlsx: sel angka
     )
 
-    class Model(val kind: String, val html: String, val units: Map<String, EditUnit>, val zipBytes: ByteArray)
+    /** pageW/pageH/margin dalam twips (1/20 poin); bawaan = A4 dengan margin 1 inci. */
+    class Model(
+        val kind: String, val html: String, val units: Map<String, EditUnit>, val zipBytes: ByteArray,
+        val pageW: Int = 11906, val pageH: Int = 16838,
+        val mT: Int = 1440, val mR: Int = 1440, val mB: Int = 1440, val mL: Int = 1440
+    )
 
     /** Format paragraf (Word). Nilai null = tidak diubah. align: left | center | right | both */
     class ParaFmt(
@@ -113,6 +118,92 @@ document.addEventListener('click',function(e){
   while(el&&el!==document&&!(el.getAttribute&&el.getAttribute('data-e'))){el=el.parentNode;}
   if(el&&el.getAttribute){AndroidEdit.edit(el.getAttribute('data-e'));}
 });
+</script>
+"""
+
+    /**
+     * Tata letak halaman Word: tiap halaman berupa lembar putih seukuran kertas asli (A4 / F4 / ukuran dokumen),
+     * lengkap dengan margin. Blok (paragraf / tabel) yang tidak muat dipindah ke halaman berikutnya,
+     * page break yang disengaja dihormati, dan antar halaman diberi jeda abu-abu.
+     */
+    const val PAGE_ASSETS = """
+<style>.pgsp{margin:0;padding:0}</style>
+<script>
+function paginate(){
+  var doc=document.getElementById('doc'); if(!doc){return;}
+  var ph=parseFloat(doc.getAttribute('data-ph')), pw=parseFloat(doc.getAttribute('data-pw'));
+  var mt=parseFloat(doc.getAttribute('data-mt')), mb=parseFloat(doc.getAttribute('data-mb'));
+  var GAP=20, period=ph+GAP, contentH=ph-mt-mb;
+  var olds=doc.querySelectorAll('.pgsp');
+  for(var i=olds.length-1;i>=0;i--){olds[i].parentNode.removeChild(olds[i]);}
+  doc.style.minHeight='';
+  var y0=window.pageYOffset, base=doc.getBoundingClientRect().top+y0;
+  var info=[], k, r, cs;
+  for(k=0;k<doc.children.length;k++){
+    var el=doc.children[k]; r=el.getBoundingClientRect(); cs=window.getComputedStyle(el);
+    var rows=[];
+    if(el.tagName==='TABLE'){
+      for(var q=0;q<el.rows.length;q++){
+        var rr=el.rows[q].getBoundingClientRect();
+        rows.push({el:el.rows[q],top:rr.top+y0-base,bottom:rr.bottom+y0-base});
+      }
+    }
+    var pbEl=el.querySelector?el.querySelector('.pb'):null;
+    info.push({el:el,top:r.top+y0-base,bottom:r.bottom+y0-base,
+      mt:parseFloat(cs.marginTop)||0,mb:parseFloat(cs.marginBottom)||0,rows:rows,
+      pb:pbEl?(pbEl.getBoundingClientRect().bottom+y0-base):null});
+  }
+  var shift=0, plans=[], rowPlans=[], forced=null;
+  for(var j=0;j<info.length;j++){
+    var b=info[j], h=b.bottom-b.top, X=0, inner=0;
+    var top=b.top+shift;
+    if(forced!==null && top<forced-0.5){X=forced-top;}
+    forced=null;
+    var t2=top+X, b2=b.bottom+shift+X;
+    var pg=Math.floor((t2+0.5)/period), limit=pg*period+ph-mb;
+    if(t2>limit-1){
+      X+=(pg+1)*period+mt-t2;
+    }else if(b2>limit+0.5){
+      if(h<=contentH){
+        X+=(pg+1)*period+mt-t2;
+      }else if(b.rows.length>1){
+        var s2=shift+X;
+        for(var m=0;m<b.rows.length;m++){
+          var row=b.rows[m], rt=row.top+s2, rb=row.bottom+s2, rh=row.bottom-row.top;
+          var rp=Math.floor((rt+0.5)/period), rl=rp*period+ph-mb;
+          if(rt>rl-1||(rb>rl+0.5&&rh<=contentH)){
+            var RX=(rp+1)*period+mt-rt;
+            rowPlans.push({row:row.el,X:RX,cols:row.el.cells.length});
+            s2+=RX; inner+=RX;
+          }
+        }
+      }
+    }
+    if(X>0){plans.push({el:b.el,X:X,pm:Math.min(j>0?info[j-1].mb:0,b.mt)});}
+    shift+=X+inner;
+    if(b.pb!==null){
+      var pbPos=b.pb+shift;
+      forced=(Math.floor((pbPos+0.5)/period)+1)*period+mt;
+    }
+  }
+  for(var s=0;s<plans.length;s++){
+    var pl=plans[s], sp=document.createElement('div');
+    sp.className='pgsp'; sp.style.height=Math.max(0,pl.X-pl.pm)+'px';
+    pl.el.parentNode.insertBefore(sp,pl.el);
+  }
+  for(var u=0;u<rowPlans.length;u++){
+    var rpl=rowPlans[u], tr=document.createElement('tr'), td=document.createElement('td');
+    tr.className='pgsp'; td.colSpan=Math.max(1,rpl.cols);
+    td.style.cssText='padding:0;border:0;min-width:0;height:'+rpl.X+'px';
+    tr.appendChild(td); rpl.row.parentNode.insertBefore(tr,rpl.row);
+  }
+  var docH=doc.getBoundingClientRect().height;
+  var pages=Math.max(1,Math.ceil((docH+GAP)/period-0.02));
+  doc.style.minHeight=(pages*period-GAP)+'px';
+  doc.style.backgroundImage='repeating-linear-gradient(to bottom,#fff 0px,#fff '+ph+'px,#cfd8dc '+ph+'px,#cfd8dc '+period+'px)';
+  window.__pg={n:pages,ph:ph,pw:pw,period:period,gap:GAP};
+}
+window.addEventListener('load',function(){try{paginate();}catch(e){}});
 </script>
 """
 
@@ -467,7 +558,28 @@ document.addEventListener('click',function(e){
         val sb = StringBuilder()
         val has = scanDocx(xml, part, rels, files, units, sb)
         val html = if (has) sb.toString() else sb.toString() + "<p><i>Dokumen kosong. Ketuk paragraf lalu pakai menu Insert.</i></p>"
-        return Model("doc", html, units, bytes)
+        val pg = pageInfo(String(xml, UTF8))
+        return Model("doc", pagedHtml(html, pg) + PAGE_ASSETS, units, bytes, pg[0], pg[1], pg[2], pg[3], pg[4], pg[5])
+    }
+
+    /** Ukuran kertas + margin dari <w:pgSz> / <w:pgMar> terakhir (pengaturan bagian utama). Urutan: w, h, atas, kanan, bawah, kiri. */
+    private fun pageInfo(xml: String): IntArray {
+        val r = intArrayOf(11906, 16838, 1440, 1440, 1440, 1440)
+        fun attr(tag: String, name: String): Int? =
+            Regex("w:$name=\"(-?\\d+)\"").find(tag)?.groupValues?.get(1)?.toIntOrNull()
+        Regex("<w:pgSz[^>]*>").findAll(xml).lastOrNull()?.value?.let { t ->
+            val w = attr(t, "w")
+            val h = attr(t, "h")
+            if (w != null && h != null && w in 2000..40000 && h in 2000..40000) { r[0] = w; r[1] = h }
+        }
+        Regex("<w:pgMar[^>]*>").findAll(xml).lastOrNull()?.value?.let { t ->
+            val names = listOf("top", "right", "bottom", "left")
+            for (i in names.indices) {
+                val v = attr(t, names[i])
+                if (v != null) r[2 + i] = Math.abs(v).coerceAtMost(r[0] / 3)
+            }
+        }
+        return r
     }
 
     // ---------------------------------------------------------------- PowerPoint
@@ -1118,5 +1230,49 @@ document.addEventListener('click',function(e){
             x = x.substring(0, end2) + "<w:p/>" + x.substring(end2)
         }
         return x
+    }
+
+    // ---------------------------------------------------------------- ukuran kertas
+    /** Lembar halaman: lebar & tinggi kertas, margin, dan gaya dasar. Satuan twips -> piksel CSS (1 px = 15 twips). */
+    private fun pagedHtml(body: String, pg: IntArray): String {
+        fun px(t: Int) = String.format(java.util.Locale.US, "%.1f", t / 15.0)
+        val contentH = px(pg[1] - pg[2] - pg[4])
+        return "<style>#doc{margin:16px auto;background:#fff;box-sizing:border-box;width:" + px(pg[0]) + "px;" +
+            "padding:" + px(pg[2]) + "px " + px(pg[3]) + "px " + px(pg[4]) + "px " + px(pg[5]) + "px;" +
+            "font-size:14.67px;line-height:1.25;box-shadow:0 0 5px rgba(0,0,0,.4)}" +
+            "#doc img{max-height:" + contentH + "px;object-fit:contain}</style>" +
+            "<div id=\"doc\" data-pw=\"" + px(pg[0]) + "\" data-ph=\"" + px(pg[1]) +
+            "\" data-mt=\"" + px(pg[2]) + "\" data-mb=\"" + px(pg[4]) + "\">" + body + "</div>"
+    }
+
+    /** Ganti ukuran kertas semua bagian dokumen (twips). A4 = 11906 x 16838, F4 = 12189 x 18709. */
+    fun setPageSize(model: Model, w: Int, h: Int): ByteArray = editDocument(model) { xml ->
+        val pgSz = "<w:pgSz w:w=\"$w\" w:h=\"$h\"/>"
+        val szRe = Regex("<w:pgSz(?=[\\s/>])[^>]*?/>")
+        var x = xml
+        if (szRe.containsMatchIn(x)) {
+            x = szRe.replace(x) { pgSz }                       // orientasi lama (landscape) ikut hilang
+        } else {
+            val newSect = "<w:sectPr>" + pgSz +
+                "<w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" " +
+                "w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr>"
+            val selfRe = Regex("<w:sectPr(?=[\\s/>])[^>]*?/>")
+            val lastSelf = selfRe.findAll(x).lastOrNull()
+            val sect = x.lastIndexOf("<w:sectPr")
+            val lastP = x.lastIndexOf("</w:p>")
+            if (lastSelf != null && lastSelf.range.first == sect && sect > lastP) {
+                x = x.substring(0, lastSelf.range.first) + newSect + x.substring(lastSelf.range.last + 1)
+            } else if (sect != -1 && sect > lastP) {
+                val close = x.indexOf("</w:sectPr>", sect)
+                val mar = x.indexOf("<w:pgMar", sect)
+                val at = if (mar != -1 && (close == -1 || mar < close)) mar else close
+                x = if (at != -1) x.substring(0, at) + pgSz + x.substring(at)
+                    else { val e = bodyEndPos(x); x.substring(0, e) + newSect + x.substring(e) }
+            } else {
+                val e = bodyEndPos(x)
+                x = x.substring(0, e) + newSect + x.substring(e)
+            }
+        }
+        x
     }
 }

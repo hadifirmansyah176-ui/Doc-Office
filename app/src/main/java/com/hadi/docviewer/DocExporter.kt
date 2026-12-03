@@ -13,20 +13,27 @@ import org.json.JSONObject
 import org.json.JSONTokener
 
 /**
- * Mengubah halaman HTML dokumen menjadi potongan-potongan gambar seukuran halaman A4
- * (dipakai untuk Save As PDF / JPEG / JPG / PNG dan untuk thumbnail halaman).
+ * Mengubah halaman HTML dokumen menjadi gambar per halaman (Save As PDF / JPEG / JPG / PNG dan thumbnail).
+ * Dokumen Word yang sudah "berhalaman" (ada #doc hasil paginate) dipotong persis per lembar kertas
+ * (A4 / F4 / ukuran asli dokumen). Dokumen lain dipotong seukuran A4 di antara paragraf / baris tabel.
  * Memakai WebView tersendiri yang tidak terlihat supaya tampilan utama tidak terganggu.
- * Batas halaman: (1) page break yang sengaja disisipkan, (2) di antara paragraf / baris tabel
- * supaya tulisan tidak terpotong di tengah.
  */
-class DocExporter(private val act: Activity, private val html: String) {
+class DocExporter(
+    private val act: Activity,
+    private val html: String,
+    private val widthFactor: Float = 1f      // 1 = selebar layar; >1 lebih tajam, <1 lebih ringan
+) {
 
     /** Satu blok isi tingkat atas (paragraf atau tabel) beserta letaknya (piksel CSS dari atas dokumen). */
     class Block(val top: Double, val isTable: Boolean, val ids: List<String>)
 
     class Plan(
         val cuts: List<Double>, val wCss: Double, val hCss: Double,
-        val blocks: List<Block> = emptyList()
+        val blocks: List<Block> = emptyList(),
+        val xOff: Double = 0.0,                       // tepi kiri lembar (piksel CSS)
+        val pageHeights: List<Double>? = null,        // tinggi tiap lembar (tanpa jeda antar halaman)
+        val pdfW: Int = 595,                          // ukuran halaman PDF dalam poin
+        val pdfH: Int = 842
     ) {
         val pages: Int get() = cuts.size - 1
 
@@ -44,26 +51,12 @@ class DocExporter(private val act: Activity, private val html: String) {
 (function(){
   document.body.classList.add('exporting');
   var de=document.documentElement;
-  var W=de.clientWidth;
-  var H=Math.max(de.scrollHeight,document.body.scrollHeight);
   var y0=window.pageYOffset;
-  var els=document.querySelectorAll('p,tr,h3,img,.slide');
-  var b=[];
-  for(var i=0;i<els.length;i++){
-    var el=els[i];
-    if(el.tagName!=='TR'){
-      var q=el.parentNode,inCell=false;
-      while(q&&q!==document){if(q.tagName==='TD'){inCell=true;break;}q=q.parentNode;}
-      if(inCell)continue;
-    }
-    var r=el.getBoundingClientRect();
-    b.push(r.bottom+y0);
-  }
-  var pb=[];
-  var pbs=document.querySelectorAll('.pb');
-  for(var j=0;j<pbs.length;j++){pb.push(pbs[j].getBoundingClientRect().bottom+y0);}
+  var H=Math.max(de.scrollHeight,document.body.scrollHeight);
+  var doc=document.getElementById('doc');
+  var host=doc||document.body;
   var blocks=[];
-  var ch=document.body.children;
+  var ch=host.children;
   for(var k=0;k<ch.length;k++){
     var c=ch[k],tn=c.tagName,ids=[];
     if(tn==='P'&&c.getAttribute('data-e')){ids.push(c.getAttribute('data-e'));}
@@ -73,6 +66,27 @@ class DocExporter(private val act: Activity, private val html: String) {
     }
     if(ids.length){blocks.push({t:c.getBoundingClientRect().top+y0,tb:(tn==='TABLE'),ids:ids});}
   }
+  var pgi=window.__pg;
+  if(doc&&pgi){
+    var dr=doc.getBoundingClientRect();
+    return JSON.stringify({paged:true,w:pgi.pw,ph:pgi.ph,n:pgi.n,period:pgi.period,
+      top:dr.top+y0,left:dr.left+window.pageXOffset,h:H,blocks:blocks});
+  }
+  var W=de.clientWidth;
+  var els=document.querySelectorAll('p,tr,h3,img,.slide');
+  var b=[];
+  for(var i=0;i<els.length;i++){
+    var el=els[i];
+    if(el.tagName!=='TR'){
+      var q=el.parentNode,inCell=false;
+      while(q&&q!==document){if(q.tagName==='TD'){inCell=true;break;}q=q.parentNode;}
+      if(inCell)continue;
+    }
+    b.push(el.getBoundingClientRect().bottom+y0);
+  }
+  var pb=[];
+  var pbs=document.querySelectorAll('.pb');
+  for(var j=0;j<pbs.length;j++){pb.push(pbs[j].getBoundingClientRect().bottom+y0);}
   return JSON.stringify({w:W,h:H,b:b,pb:pb,blocks:blocks});
 })()
 """
@@ -88,12 +102,12 @@ class DocExporter(private val act: Activity, private val html: String) {
             w.settings.loadWithOverviewMode = true
             w.alpha = 0.01f
             val dm = act.resources.displayMetrics
-            act.addContentView(w, FrameLayout.LayoutParams(dm.widthPixels, dm.heightPixels))
+            act.addContentView(w, FrameLayout.LayoutParams((dm.widthPixels * widthFactor).toInt().coerceAtLeast(120), dm.heightPixels))
             w.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     if (started) return
                     started = true
-                    // beri waktu sebentar supaya tata letak selesai
+                    // beri waktu supaya tata letak + pembagian halaman (paginate) selesai
                     w.postDelayed({
                         w.evaluateJavascript(planJs) { raw ->
                             val plan: Plan? = try {
@@ -104,7 +118,7 @@ class DocExporter(private val act: Activity, private val html: String) {
                             }
                             if (plan != null) onReady(plan) else onError("Dokumen tidak bisa diukur")
                         }
-                    }, 400)
+                    }, 500)
                 }
             }
             w.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
@@ -138,12 +152,6 @@ class DocExporter(private val act: Activity, private val html: String) {
     private fun buildPlan(o: JSONObject): Plan {
         val w = o.getDouble("w")
         val h = o.getDouble("h")
-        val bottoms = ArrayList<Double>()
-        o.optJSONArray("b")?.let { for (i in 0 until it.length()) bottoms.add(it.getDouble(i)) }
-        bottoms.sort()
-        val forced = ArrayList<Double>()
-        o.optJSONArray("pb")?.let { for (i in 0 until it.length()) forced.add(it.getDouble(i)) }
-        forced.sort()
         val blocks = ArrayList<Block>()
         o.optJSONArray("blocks")?.let { arr ->
             for (i in 0 until arr.length()) {
@@ -155,13 +163,35 @@ class DocExporter(private val act: Activity, private val html: String) {
             }
         }
 
+        // Dokumen Word berhalaman: tiap lembar persis seukuran kertas
+        if (o.optBoolean("paged", false)) {
+            val n = o.getInt("n").coerceAtLeast(1)
+            val ph = o.getDouble("ph")
+            val period = o.getDouble("period")
+            val top = o.getDouble("top")
+            val cuts = (0..n).map { top + it * period }
+            return Plan(
+                cuts, w, h, blocks,
+                xOff = o.getDouble("left"),
+                pageHeights = List(n) { ph },
+                pdfW = Math.round(w * 0.75).toInt(),     // 1 piksel CSS = 0,75 poin
+                pdfH = Math.round(ph * 0.75).toInt()
+            )
+        }
+
+        val bottoms = ArrayList<Double>()
+        o.optJSONArray("b")?.let { for (i in 0 until it.length()) bottoms.add(it.getDouble(i)) }
+        bottoms.sort()
+        val forced = ArrayList<Double>()
+        o.optJSONArray("pb")?.let { for (i in 0 until it.length()) forced.add(it.getDouble(i)) }
+        forced.sort()
+
         val pageH = w * 842.0 / 595.0
         val cuts = arrayListOf(0.0)
         var start = 0.0
         var guard = 0
         while (start < h - 1 && guard++ < 3000) {
             val limit = start + pageH
-            // page break yang disengaja: halaman berakhir tepat di situ
             val f = forced.firstOrNull { it > start + 1 && it <= limit && it < h - 1 }
             if (f != null) { cuts.add(f); start = f; continue }
             if (limit >= h) { cuts.add(h); break }
@@ -192,18 +222,19 @@ class DocExporter(private val act: Activity, private val html: String) {
             w.layout(0, 0, vw, fullH)
             val s = fullH / plan.hCss
             val wPx = Math.round(plan.wCss * s).toInt().coerceAtLeast(1)
+            val x0 = plan.xOff * s
             val total = minOf(plan.pages, maxPages)
             var i = 0
             fun step() {
                 if (i >= total) { onDone(null); return }
                 try {
                     val y0 = plan.cuts[i] * s
-                    val y1 = plan.cuts[i + 1] * s
-                    val h = Math.round(y1 - y0).toInt().coerceAtLeast(1)
+                    val hPage = plan.pageHeights?.getOrNull(i) ?: (plan.cuts[i + 1] - plan.cuts[i])
+                    val h = Math.round(hPage * s).toInt().coerceAtLeast(1)
                     val bmp = Bitmap.createBitmap(wPx, h, Bitmap.Config.ARGB_8888)
                     val c = Canvas(bmp)
                     c.drawColor(Color.WHITE)
-                    c.translate(0f, (-y0).toFloat())
+                    c.translate((-x0).toFloat(), (-y0).toFloat())
                     w.draw(c)
                     onPage(i, bmp)
                     bmp.recycle()

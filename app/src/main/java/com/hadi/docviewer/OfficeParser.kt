@@ -37,7 +37,8 @@ object OfficeParser {
     private fun parser(data: ByteArray): XmlPullParser =
         Xml.newPullParser().also { it.setInput(ByteArrayInputStream(data), "UTF-8") }
 
-    fun toHtml(input: InputStream, ext: String): String {
+    /** Isi dokumen (tanpa kerangka HTML). */
+    fun toBody(input: InputStream, ext: String): String {
         val data = input.readBytes()
         // File berekstensi lama kadang isinya OOXML (zip) -> tetap bisa dibuka
         val isZip = data.size > 2 && data[0] == 'P'.code.toByte() && data[1] == 'K'.code.toByte()
@@ -57,13 +58,19 @@ object OfficeParser {
         } catch (e: Exception) {
             "<p>Gagal membaca file: ${esc(e.javaClass.simpleName + " " + (e.message ?: ""))}</p>"
         }
-        return wrap(body)
+        return body
     }
 
+    fun toHtml(input: InputStream, ext: String): String = wrap(toBody(input, ext))
+
     /** Bungkus isi dokumen dengan kerangka HTML + gaya dasar. */
-    fun wrap(body: String): String {
-        return "<html><head><meta name='viewport' content='width=device-width, initial-scale=1, minimum-scale=0.5, maximum-scale=5'>" +
-                "<style>body{font-family:sans-serif;padding:12px;line-height:1.5}" +
+    fun wrap(
+        body: String,
+        viewport: String = "width=device-width, initial-scale=1, minimum-scale=0.5, maximum-scale=5",
+        bodyCss: String = "padding:12px"
+    ): String {
+        return "<html><head><meta name='viewport' content='$viewport'>" +
+                "<style>body{font-family:sans-serif;line-height:1.5;$bodyCss}" +
                 "table{border-collapse:collapse;margin:8px 0}td{border:1px solid #999;padding:4px 8px;vertical-align:top}" +
                 ".slide{border:1px solid #bbb;border-radius:8px;padding:12px;margin:16px 0;background:#fafafa}" +
                 "h3{color:#555}</style></head><body>$body</body></html>"
