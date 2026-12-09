@@ -86,9 +86,11 @@ open class BaseActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("Tentang")
             .setMessage(
-                "Aplikasi ini hanya untuk hiburan pribadi tidak dijual belikan.\n\n" +
-                "Versi saat ini : V1.0\n" +
-                "By.Anonim 11/2026"
+                "DocPDFviewer\n\n" +
+                "Aplikasi ini hanya untuk hiburan Pribadi tidak dijual belikan.\n" +
+                "Versi saat ini : V1.0.\n" +
+                "By.Anonim 12/2026.\n" +
+                "Abang R."
             )
             .setPositiveButton("OK", null)
             .show()
